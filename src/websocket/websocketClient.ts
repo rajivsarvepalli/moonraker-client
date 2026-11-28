@@ -157,6 +157,15 @@ export class Websocket {
   }
 
   /**
+   * Whether the underlying websocket is currently open.
+   *
+   * @return true if the websocket is open, false otherwise.
+   */
+  get isOpen(): boolean {
+    return this._underlyingWebsocket.readyState === this._underlyingWebsocket.OPEN;
+  }
+
+  /**
    * Getter for the bufferedAmount of the underlying websocket.
    *
    * @see https://developer.mozilla.org/en-US/docs/Web/API/WebSocket/bufferedAmount

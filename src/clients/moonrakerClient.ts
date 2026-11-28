@@ -1,6 +1,11 @@
 
 import { MoonrakerClientConfig } from '../model/config/clientConfig';
-import { MoonrakerError } from '../errors';
+import {
+  MoonrakerConnectionError,
+  MoonrakerError,
+  MoonrakerJsonRpcError,
+  MoonrakerTimeoutError,
+} from '../errors';
 import {
   assertValidFilename,
   assertValidGcode,
@@ -9,6 +14,12 @@ import {
   assertValidTemperature,
 } from './validation';
 import { MoonrakerHttpClient } from './httpClient';
+import {
+  JsonRpcErrorResponse,
+  JsonRpcMessage,
+  JsonRpcSuccess,
+  MoonrakerJsonRpcCallOptions,
+} from '../model/jsonRpc';
 import { AxiosRequestConfig, CreateAxiosDefaults } from 'axios';
 import { PrinterData } from '../model/octoprintPrinterData';
 import { MoonrakerFileList, MoonrakerFileMetadata, MoonrakerRootList } from '../model/fileManager';
@@ -19,6 +30,7 @@ import {
   EndstopStatus,
   GcodeHelp,
   PrintStatus,
+  PrinterObjectAttributes,
   PrinterObjectQuery,
   PrinterObjectQueryResult,
   PrinterObjectStatus,
@@ -30,7 +42,12 @@ import {
   MoonrakerTemperatureStore,
 } from '../model/serverInfo';
 import { ExponentialBackoff } from '../websocket/backoff/exponentialBackoff';
-import { WebsocketEventListener, WebsocketEvent, WebsocketEventListenerOptions } from '../websocket/websocketEvent';
+import {
+  WebsocketEventListener,
+  WebsocketEvent,
+  WebsocketEventListenerOptions,
+  WebsocketEventMap,
+} from '../websocket/websocketEvent';
 import { WebsocketBuilder } from '../websocket/websocketClientBuilder';
 import { Websocket } from '../websocket/websocketClient';
 import { MessageEvent } from 'ws';
@@ -38,10 +55,43 @@ import { PrinterObjectNotification } from '../model/printerObjectNotification';
 import { RingQueue } from '../websocket/queue/ringQueue';
 
 
+/**
+ * Handle returned by `subscribeToPrinterObjectStatusWithListener`.
+ */
+export interface PrinterObjectSubscription {
+  /**
+   * The objects that were subscribed to.
+   */
+  readonly objects: PrinterObjectQuery;
+
+  /**
+   * Removes the listener and (when no other listener still needs the objects)
+   * requests that Moonraker stops sending updates for them.
+   */
+  unsubscribe(): void;
+}
+
+interface PendingJsonRpcRequest {
+  readonly method: string;
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (error: Error) => void;
+  readonly timeout?: ReturnType<typeof globalThis.setTimeout>;
+}
+
+interface SubscriptionState {
+  readonly objects: PrinterObjectQuery;
+  readonly listener: WebsocketEventListener<WebsocketEvent.message>;
+}
+
 export class MoonrakerClient {
   config: MoonrakerClientConfig;
   httpClient: MoonrakerHttpClient;
   websocketClient: Websocket;
+
+  private nextJsonRpcId = 1;
+  private readonly pendingJsonRpcRequests = new Map<number, PendingJsonRpcRequest>();
+  private readonly subscriptions = new Map<number, SubscriptionState>();
+  private nextSubscriptionId = 1;
 
   constructor(configValue: MoonrakerClientConfig, httpClientConfig?: CreateAxiosDefaults) {
     this.config = { ...configValue };
@@ -51,6 +101,109 @@ export class MoonrakerClient {
       .withBuffer(new RingQueue(this.config.websocketMessageQueueSize ?? 10000))
       .withBackoff(new ExponentialBackoff(1000, 3))
       .build();
+
+    this.websocketClient.addEventListener(WebsocketEvent.message, this.handleJsonRpcMessage);
+    this.websocketClient.addEventListener(WebsocketEvent.close, this.handleWebsocketClose);
+    this.websocketClient.addEventListener(WebsocketEvent.reconnect, this.handleWebsocketReconnect);
+  }
+
+  /**
+   * Whether the websocket connection is currently open.
+   */
+  get isConnected(): boolean {
+    return this.websocketClient.isOpen;
+  }
+
+  /**
+   * Resolves when the websocket is connected.
+   *
+   * @param timeoutMs Maximum time to wait, in milliseconds. Defaults to 10,000.
+   * @throws MoonrakerTimeoutError if the connection is not established in time.
+   */
+  waitForConnection(timeoutMs = 10000): Promise<void> {
+    if (this.isConnected) {
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+      const cleanup = () => {
+        if (timer !== undefined) {
+          globalThis.clearTimeout(timer);
+        }
+        this.websocketClient.removeEventListener(WebsocketEvent.open, onOpen);
+      };
+      const onOpen: WebsocketEventListener<WebsocketEvent.open> = () => {
+        cleanup();
+        resolve();
+      };
+
+      if (timeoutMs > 0) {
+        timer = globalThis.setTimeout(() => {
+          cleanup();
+          reject(new MoonrakerTimeoutError(`Websocket did not connect within ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+      this.websocketClient.addEventListener(WebsocketEvent.open, onOpen);
+    });
+  }
+
+  /**
+   * Sends a JSON-RPC request over the websocket and resolves with its result.
+   *
+   * Pending calls are rejected with `MoonrakerConnectionError` if the websocket
+   * closes and with `MoonrakerTimeoutError` if no response arrives in time.
+   *
+   * @param method JSON-RPC method (for example `printer.info`).
+   * @param params Optional request parameters.
+   * @param options Optional call options.
+   */
+  call<T = unknown>(
+    method: string,
+    params?: unknown,
+    options: MoonrakerJsonRpcCallOptions = {},
+  ): Promise<T> {
+    const id = this.nextJsonRpcId++;
+    const timeoutMs = options.timeoutMs ?? 10000;
+    const request = this.constructJsonRpcRequest(method, params, id);
+
+    return new Promise<T>((resolve, reject) => {
+      const timeout = timeoutMs <= 0
+        ? undefined
+        : globalThis.setTimeout(() => {
+          this.pendingJsonRpcRequests.delete(id);
+          reject(new MoonrakerTimeoutError(
+            `JSON-RPC call '${method}' did not receive a response within ${timeoutMs}ms`,
+          ));
+        }, timeoutMs);
+
+      this.pendingJsonRpcRequests.set(id, {
+        method,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timeout,
+      });
+
+      try {
+        this.websocketClient.send(request);
+      } catch (error) {
+        if (timeout !== undefined) {
+          globalThis.clearTimeout(timeout);
+        }
+        this.pendingJsonRpcRequests.delete(id);
+        reject(MoonrakerError.from(error));
+      }
+
+      if (this.websocketClient.closedByUser) {
+        if (timeout !== undefined) {
+          globalThis.clearTimeout(timeout);
+        }
+        this.pendingJsonRpcRequests.delete(id);
+        reject(new MoonrakerConnectionError(
+          `Websocket was closed before JSON-RPC call '${method}' completed`,
+        ));
+      }
+    });
   }
 
   /**
@@ -599,41 +752,122 @@ export class MoonrakerClient {
     return this.websocketClient.send(this.constructJsonRpcRequest(method, data));
   }
 
+  /**
+   * Subscribes to printer object updates and invokes `listener` for updates
+   * that affect the requested objects.
+   *
+   * Multiple subscriptions are merged into a single Moonraker subscription, so
+   * subscribing to different objects no longer replaces earlier subscriptions.
+   *
+   * @param objects Object names mapped to the attributes to subscribe to. Use `null` for all attributes.
+   * @param listener Callback invoked with the event time and notification data.
+   * @returns A handle whose `unsubscribe()` method removes the listener and updates the server subscription.
+   */
   subscribeToPrinterObjectStatusWithListener(
-    objects: Record<string, string[] | undefined>,
-    listener: (data: PrinterObjectNotification) => void): void {
+    objects: PrinterObjectQuery,
+    listener: (data: PrinterObjectNotification) => void,
+  ): PrinterObjectSubscription {
+    assertValidObjectQuery(objects);
+    const normalizedObjects = this.normalizeObjectQuery(objects);
+    const subscriptionId = this.nextSubscriptionId++;
+    const requestedNames = Object.keys(normalizedObjects);
 
-    this.subscribeToPrinterObjectStatus(objects);
+    const filterListener: WebsocketEventListener<WebsocketEvent.message> = (_socket, event) => {
+      let jsonRpcMessage: JsonRpcMessage | undefined;
+      try {
+        jsonRpcMessage = JSON.parse(event.data.toString()) as JsonRpcMessage;
+      } catch {
+        return;
+      }
 
-    const filterListener = (_socket, event: MessageEvent) => {
-      const jsonRpcMessage = JSON.parse(event.data.toString());
+      if (!('method' in jsonRpcMessage) || jsonRpcMessage.method !== 'notify_status_update') {
+        return;
+      }
 
-      if (jsonRpcMessage?.method === 'notify_status_update') {
-        const updatedPrinterObject = jsonRpcMessage?.params ?? [];
-        const requestedPrinterObjects = Object.keys(objects) ?? [];
-        let objectsNotified: string[] = [];
+      const params = jsonRpcMessage.params;
+      if (!Array.isArray(params) || params.length === 0) {
+        return;
+      }
 
-        if (updatedPrinterObject.length > 1) {
-          objectsNotified = Object.keys(updatedPrinterObject[0]);
-        }
+      const notification = params[0];
+      if (
+        notification === null ||
+        notification === undefined ||
+        typeof notification !== 'object'
+      ) {
+        return;
+      }
 
-        if(objectsNotified.some(object => requestedPrinterObjects.includes(object))) {
-          listener({
-            eventTime: updatedPrinterObject[1],
-            objectNotification: updatedPrinterObject[0],
-          });
+      const updatedObjects = Object.keys(notification as Record<string, unknown>);
+      if (!updatedObjects.some((object) => requestedNames.includes(object))) {
+        return;
+      }
+
+      const filteredNotification: Record<string, unknown> = {};
+      for (const object of updatedObjects) {
+        if (requestedNames.includes(object)) {
+          filteredNotification[object] = (notification as Record<string, unknown>)[object];
         }
       }
+
+      listener({
+        eventTime: typeof params[1] === 'number' ? params[1] : 0,
+        objectNotification: filteredNotification,
+      });
     };
 
+    this.subscriptions.set(subscriptionId, {
+      objects: normalizedObjects,
+      listener: filterListener,
+    });
     this.websocketClient.addEventListener(WebsocketEvent.message, filterListener);
+    this.refreshSubscription();
+
+    return {
+      objects: normalizedObjects,
+      unsubscribe: () => this.removeSubscription(subscriptionId),
+    };
   }
 
-  subscribeToPrinterObjectStatus(objects: Record<string, string[] | undefined>): void {
-    const subscribeRequest = this.constructJsonRpcRequest('printer.objects.subscribe', {
-      'objects': objects,
-    });
-    this.websocketClient.send(subscribeRequest);
+  /**
+   * Requests status updates for printer objects without registering a local
+   * listener. Most callers should prefer
+   * `subscribeToPrinterObjectStatusWithListener`, which manages subscriptions
+   * and returns an unsubscribe handle.
+   *
+   * @param objects Object names mapped to the attributes to subscribe to. Use `null` for all attributes.
+   */
+  subscribeToPrinterObjectStatus(objects: PrinterObjectQuery): void {
+    assertValidObjectQuery(objects);
+    this.websocketClient.send(this.constructJsonRpcRequest('printer.objects.subscribe', {
+      objects: this.normalizeObjectQuery(objects),
+    }));
+  }
+
+  /**
+   * Closes the websocket connection, rejects all pending JSON-RPC calls, and
+   * clears local subscriptions. No automatic reconnection will be attempted.
+   */
+  close(): void {
+    for (const pending of this.pendingJsonRpcRequests.values()) {
+      if (pending.timeout !== undefined) {
+        globalThis.clearTimeout(pending.timeout);
+      }
+      pending.reject(new MoonrakerConnectionError(
+        `Websocket closed before JSON-RPC call '${pending.method}' completed`,
+      ));
+    }
+    this.pendingJsonRpcRequests.clear();
+
+    for (const subscription of this.subscriptions.values()) {
+      this.websocketClient.removeEventListener(WebsocketEvent.message, subscription.listener);
+    }
+    this.subscriptions.clear();
+
+    this.websocketClient.removeEventListener(WebsocketEvent.message, this.handleJsonRpcMessage);
+    this.websocketClient.removeEventListener(WebsocketEvent.close, this.handleWebsocketClose);
+    this.websocketClient.removeEventListener(WebsocketEvent.reconnect, this.handleWebsocketReconnect);
+    this.websocketClient.close();
   }
 
   addWebsocketMessageListener(listener: WebsocketEventListener<WebsocketEvent.message>, options?: WebsocketEventListenerOptions) {
@@ -647,12 +881,109 @@ export class MoonrakerClient {
     this.websocketClient.addEventListener(type, listener, options);
   }
 
-  private constructJsonRpcRequest(method: string, data: unknown): string {
-    return JSON.stringify({
-      'jsonrpc': '2.0',
-      'method': method,
-      'params': data,
-      'id': Math.floor(Math.random() * 100000),
-    }, (k, v) => v === undefined ? null : v);
+  private constructJsonRpcRequest(
+    method: string,
+    data: unknown,
+    id = this.nextJsonRpcId++,
+  ): string {
+    const message: Record<string, unknown> = {
+      jsonrpc: '2.0',
+      method,
+      id,
+    };
+
+    if (data !== undefined) {
+      message.params = data;
+    }
+
+    return JSON.stringify(message, (_key, value) => value === undefined ? null : value);
+  }
+
+  private handleJsonRpcMessage = (_socket: Websocket, event: MessageEvent) => {
+    let message: JsonRpcMessage | undefined;
+    try {
+      message = JSON.parse(event.data.toString()) as JsonRpcMessage;
+    } catch {
+      return;
+    }
+
+    const id = (message as { id?: unknown }).id;
+    if (typeof id !== 'number') {
+      return;
+    }
+
+    const pending = this.pendingJsonRpcRequests.get(id);
+    if (pending === undefined) {
+      return;
+    }
+
+    if (pending.timeout !== undefined) {
+      globalThis.clearTimeout(pending.timeout);
+    }
+    this.pendingJsonRpcRequests.delete(id);
+
+    if ('error' in message) {
+      const error = (message as JsonRpcErrorResponse).error;
+      pending.reject(new MoonrakerJsonRpcError(error.code, error.message, error.data));
+      return;
+    }
+
+    pending.resolve((message as JsonRpcSuccess).result);
+  };
+
+  private handleWebsocketClose = () => {
+    for (const pending of this.pendingJsonRpcRequests.values()) {
+      if (pending.timeout !== undefined) {
+        globalThis.clearTimeout(pending.timeout);
+      }
+      pending.reject(new MoonrakerConnectionError(
+        `Websocket closed before JSON-RPC call '${pending.method}' completed`,
+      ));
+    }
+    this.pendingJsonRpcRequests.clear();
+  };
+
+  private handleWebsocketReconnect = () => {
+    this.refreshSubscription();
+  };
+
+  private refreshSubscription(): void {
+    const objects: PrinterObjectQuery = {};
+
+    for (const subscription of this.subscriptions.values()) {
+      for (const [objectName, attributes] of Object.entries(subscription.objects)) {
+        if (!(objectName in objects)) {
+          objects[objectName] = attributes ?? null;
+        } else {
+          objects[objectName] = this.mergeAttributes(objects[objectName], attributes);
+        }
+      }
+    }
+
+    this.websocketClient.send(this.constructJsonRpcRequest('printer.objects.subscribe', {
+      objects,
+    }));
+  }
+
+  private removeSubscription(subscriptionId: number): void {
+    const subscription = this.subscriptions.get(subscriptionId);
+    if (subscription === undefined) {
+      return;
+    }
+
+    this.websocketClient.removeEventListener(WebsocketEvent.message, subscription.listener);
+    this.subscriptions.delete(subscriptionId);
+    this.refreshSubscription();
+  }
+
+  private mergeAttributes(
+    left: PrinterObjectAttributes | undefined,
+    right: PrinterObjectAttributes | undefined,
+  ): PrinterObjectAttributes {
+    if (left === null || left === undefined || right === null || right === undefined) {
+      return null;
+    }
+
+    return Array.from(new Set([...left, ...right]));
   }
 }

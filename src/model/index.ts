@@ -1,5 +1,6 @@
 export * from './config';
 export * from './fileManager';
+export * from './jsonRpc';
 export * from './machineSystemInfo';
 export * from './octoprintPrinterData';
 export * from './printerInfo';

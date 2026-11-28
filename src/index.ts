@@ -1,4 +1,5 @@
 export { MoonrakerClient } from './clients/moonrakerClient';
+export type { PrinterObjectSubscription } from './clients/moonrakerClient';
 export { MoonrakerHttpClient } from './clients/httpClient';
 
 export * from './model';

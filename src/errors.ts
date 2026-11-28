@@ -113,3 +113,38 @@ export class MoonrakerValidationError extends MoonrakerError {
     this.name = 'MoonrakerValidationError';
   }
 }
+
+/**
+ * Error returned by Moonraker's JSON-RPC layer.
+ */
+export class MoonrakerJsonRpcError extends MoonrakerError {
+  readonly jsonRpcCode: number;
+  readonly data?: unknown;
+
+  constructor(code: number, message: string, data?: unknown) {
+    super(message);
+    this.name = 'MoonrakerJsonRpcError';
+    this.jsonRpcCode = code;
+    this.data = data;
+  }
+}
+
+/**
+ * Error thrown when a websocket JSON-RPC call does not receive a response in time.
+ */
+export class MoonrakerTimeoutError extends MoonrakerError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MoonrakerTimeoutError';
+  }
+}
+
+/**
+ * Error thrown when the websocket is closed while a call is pending.
+ */
+export class MoonrakerConnectionError extends MoonrakerError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MoonrakerConnectionError';
+  }
+}
