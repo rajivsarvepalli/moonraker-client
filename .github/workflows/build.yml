@@ -37,5 +37,5 @@ jobs:
           npx publint
           npx attw --pack .
 
-      - name: Audit production dependencies
-        run: npm audit --omit=dev --audit-level=high
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
