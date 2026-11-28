@@ -8,7 +8,9 @@ const OBJECT_NAME_PATTERN = /^[A-Za-z0-9_.:-]+$/;
 // Klipper allows newlines to separate multiple gcode commands, so \n, \r, and
 // \t are permitted. Other C0/C1 control characters may truncate or confuse the
 // printer's parser.
+// eslint-disable-next-line no-control-regex
 const INVALID_GCODE_CONTROL_CHARACTERS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
+// eslint-disable-next-line no-control-regex
 const INVALID_FILENAME_CHARACTERS = /[\u0000-\u001F\u007F-\u009F]/;
 
 const MAX_TEMPERATURE = 1000;
@@ -90,6 +92,7 @@ export function assertValidObjectQuery(
       throw new MoonrakerValidationError('printer object name must not be empty');
     }
 
+    // eslint-disable-next-line no-control-regex
     if (/[\u0000-\u001F\u007F]/.test(objectName)) {
       throw new MoonrakerValidationError('printer object name contains invalid control characters');
     }

@@ -17,6 +17,7 @@ export class MoonrakerError extends Error {
   readonly statusCode?: number;
   readonly code?: string;
   readonly response?: unknown;
+  readonly cause?: unknown;
 
   constructor(message: string, options?: MoonrakerErrorOptions) {
     super(message);
@@ -24,6 +25,7 @@ export class MoonrakerError extends Error {
     this.statusCode = options?.statusCode;
     this.code = options?.code;
     this.response = options?.response;
+    this.cause = options?.cause;
 
     if (options?.cause !== undefined) {
       Object.defineProperty(this, 'cause', {
