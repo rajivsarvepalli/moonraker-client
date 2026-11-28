@@ -77,3 +77,31 @@ export function assertValidTemperature(temperature: number, label: string): void
     );
   }
 }
+
+export function assertValidObjectQuery(
+  objects: Record<string, string[] | null | undefined>,
+): void {
+  if (objects === null || typeof objects !== 'object' || Array.isArray(objects)) {
+    throw new MoonrakerValidationError('printer object query must be an object');
+  }
+
+  for (const [objectName, attributes] of Object.entries(objects)) {
+    if (objectName.trim().length === 0) {
+      throw new MoonrakerValidationError('printer object name must not be empty');
+    }
+
+    if (/[\u0000-\u001F\u007F]/.test(objectName)) {
+      throw new MoonrakerValidationError('printer object name contains invalid control characters');
+    }
+
+    if (
+      attributes !== undefined &&
+      attributes !== null &&
+      (!Array.isArray(attributes) || attributes.some((attribute) => typeof attribute !== 'string'))
+    ) {
+      throw new MoonrakerValidationError(
+        `attributes for printer object '${objectName}' must be an array of strings or null`,
+      );
+    }
+  }
+}
