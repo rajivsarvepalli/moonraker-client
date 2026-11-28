@@ -22,8 +22,11 @@ export class Websocket {
 
   private _closedByUser = false; // whether the websocket was closed by the user
   private _lastConnection?: Date; // timestamp of the last connection
+  private _retryCount = 0; // retry attempts since the last successful connection
   private _underlyingWebsocket: WebSocket; // the underlying websocket, e.g. native browser websocket
   private retryTimeout?: ReturnType<typeof globalThis.setTimeout>; // timeout for the next retry, if any
+  private heartbeatInterval?: ReturnType<typeof globalThis.setInterval>;
+  private heartbeatTimeout?: ReturnType<typeof globalThis.setTimeout>;
 
   private _options: WebsocketOptions &
     Required<Pick<WebsocketOptions, 'listeners' | 'retry'>>; // options/config for the websocket
@@ -43,9 +46,33 @@ export class Websocket {
     this._url = url;
     this._protocols = protocols;
 
+    if (options?.heartbeat !== undefined) {
+      if (
+        !Number.isInteger(options.heartbeat.intervalMs) ||
+        options.heartbeat.intervalMs <= 0
+      ) {
+        throw new Error('Heartbeat interval must be a positive integer');
+      }
+      if (
+        options.heartbeat.timeoutMs !== undefined &&
+        (!Number.isInteger(options.heartbeat.timeoutMs) ||
+          options.heartbeat.timeoutMs <= 0)
+      ) {
+        throw new Error('Heartbeat timeout must be a positive integer');
+      }
+    }
+
     // make a copy of the options to prevent the user from changing them
     this._options = {
       buffer: options?.buffer,
+      connectionOptions:
+        options?.connectionOptions === undefined
+          ? undefined
+          : { ...options.connectionOptions },
+      heartbeat:
+        options?.heartbeat === undefined
+          ? undefined
+          : { ...options.heartbeat },
       retry: {
         maxRetries: options?.retry?.maxRetries,
         instantReconnect: options?.retry?.instantReconnect,
@@ -119,7 +146,16 @@ export class Websocket {
   }
 
   /**
-   * Whether the websocket was closed by the user. A websocket is closed by the user if the close().
+   * Getter for the heartbeat settings.
+   *
+   * @return the heartbeat settings, or undefined if heartbeats are disabled.
+   */
+  get heartbeat() {
+    return this._options.heartbeat;
+  }
+
+  /**
+   * Whether the websocket was closed by the user. A websocket is closed by the user if close() was called.
    *
    * @return true if the websocket was closed by the user, false otherwise.
    */
@@ -227,6 +263,7 @@ export class Websocket {
    */
   public close(code?: number, reason?: string): void {
     this.cancelScheduledConnectionRetry(); // cancel any scheduled retries
+    this.stopHeartbeat();
     this._closedByUser = true; // mark websocket as closed by user
     this._underlyingWebsocket.close(code, reason); // close underlying websocket with provided code and reason
   }
@@ -268,13 +305,17 @@ export class Websocket {
   }
 
   /**
-   * Creates a new browser-native websocket and connects it to the given URL with the given protocols
-   * and adds all event listeners to the browser-native websocket.
+   * Creates a new websocket and connects it to the given URL with the given
+   * protocols and options, then attaches the internal event listeners.
    *
-   * @return the created browser-native websocket which is also stored in the '_underlyingWebsocket' property.
+   * @return the created websocket which is also stored in the '_underlyingWebsocket' property.
    */
   private tryConnect(): WebSocket {
-    this._underlyingWebsocket = new WebSocket(this.url, this.protocols); // create new browser-native websocket and add all event listeners
+    this._underlyingWebsocket = new WebSocket(
+      this.url,
+      this.protocols,
+      this._options.connectionOptions,
+    );
     this._underlyingWebsocket.addEventListener(
       WebsocketEvent.open,
       this.handleOpenEvent,
@@ -291,12 +332,14 @@ export class Websocket {
       WebsocketEvent.message,
       this.handleMessageEvent,
     );
+    this._underlyingWebsocket.on('pong', this.handlePongEvent);
 
     return this._underlyingWebsocket;
   }
 
   /**
-   * Removes all event listeners from the browser-native websocket and closes it.
+   * Removes all internal event listeners from the underlying websocket,
+   * stops heartbeats, and closes it.
    */
   private clearWebsocket() {
     this._underlyingWebsocket.removeEventListener(
@@ -315,39 +358,51 @@ export class Websocket {
       WebsocketEvent.message,
       this.handleMessageEvent,
     );
+    this._underlyingWebsocket.off('pong', this.handlePongEvent);
+    this.stopHeartbeat();
     this._underlyingWebsocket.close();
   }
 
   /**
-   * Handles the 'open' event of the browser-native websocket.
+   * Handles the 'open' event of the underlying websocket.
    * @param event to handle.
    */
   private handleOpenEvent = (event: WebSocket.Event) =>
     this.handleEvent(WebsocketEvent.open, event);
 
   /**
-   * Handles the 'error' event of the browser-native websocket.
+   * Handles the 'error' event of the underlying websocket.
    * @param event to handle.
    */
   private handleErrorEvent = (event: WebSocket.Event) =>
     this.handleEvent(WebsocketEvent.error, event);
 
   /**
-   * Handles the 'close' event of the browser-native websocket.
+   * Handles the 'close' event of the underlying websocket.
    * @param event to handle.
    */
   private handleCloseEvent = (event: CloseEvent) =>
     this.handleEvent(WebsocketEvent.close, event);
 
   /**
-   * Handles the 'message' event of the browser-native websocket.
+   * Handles the 'message' event of the underlying websocket.
    * @param event to handle.
    */
   private handleMessageEvent = (event: MessageEvent) =>
     this.handleEvent(WebsocketEvent.message, event);
 
   /**
+   * Handles a pong frame, cancelling the pending heartbeat timeout.
+   */
+  private handlePongEvent = () => {
+    this.clearHeartbeatTimeout();
+  };
+
+  /**
    * Dispatch an event to all listeners of the given event-type.
+   *
+   * Listener exceptions are isolated so that one bad listener cannot break
+   * the websocket state machine or prevent other listeners from running.
    *
    * @param type of the event to dispatch.
    * @param event to dispatch.
@@ -361,7 +416,11 @@ export class Websocket {
     const newEventListeners: WebsocketEventListeners[K] = [];
 
     eventListeners.forEach(({ listener, options }) => {
-      listener(this, event); // invoke listener with event
+      try {
+        listener(this, event); // invoke listener with event
+      } catch {
+        // A listener must not break the websocket; other listeners still run.
+      }
 
       if (
         options === undefined ||
@@ -387,22 +446,26 @@ export class Websocket {
   ) {
     switch (type) {
       case WebsocketEvent.close:
+        this.stopHeartbeat();
         this.dispatchEvent(type, event);
         this.scheduleConnectionRetryIfNeeded(); // schedule a new connection retry if the websocket was closed by the server
         break;
 
       case WebsocketEvent.open:
-        if (this.backoff !== undefined && this._lastConnection !== undefined) {
-          // websocket was reconnected, dispatch reconnect event and reset backoff
+        this.cancelScheduledConnectionRetry();
+        if (this._lastConnection !== undefined && this.backoff !== undefined) {
+          // websocket was reconnected, dispatch reconnect event and reset retry state
           const detail: ReconnectEventDetail = {
-            retries: this.backoff.retries,
+            retries: this._retryCount,
             lastConnection: new Date(this._lastConnection),
           };
-          const event: ReconnectEventDetail = detail;
-          this.dispatchEvent(WebsocketEvent.reconnect, event);
-          this.backoff.reset();
+          this.dispatchEvent(WebsocketEvent.reconnect, detail);
         }
+
         this._lastConnection = new Date();
+        this._retryCount = 0;
+        this.backoff?.reset();
+        this.startHeartbeat();
         this.dispatchEvent(type, event); // dispatch open event and send buffered data
         this.sendBufferedData();
         break;
@@ -447,39 +510,115 @@ export class Websocket {
       return; // no backoff defined, no retry
     }
 
-    // handler dispatches the retry event to all listeners of the retry event-type
-    const handleRetryEvent = (detail: RetryEventDetail) => {
-      const event: RetryEventDetail = detail;
-      this.handleEvent(WebsocketEvent.retry, event);
-    };
+    const retries = this._retryCount + 1;
+    if (
+      this._options.retry.maxRetries !== undefined &&
+      retries > this._options.retry.maxRetries
+    ) {
+      return; // maximum number of retries reached
+    }
 
-    // create retry event detail, depending on the 'instantReconnect' option
+    this._retryCount = retries;
+    const isFirstRetry = retries === 1;
+    const isInstantReconnect =
+      this._options.retry.instantReconnect === true && isFirstRetry;
+
     const retryEventDetail: RetryEventDetail = {
-      backoff:
-        this._options.retry.instantReconnect === true ? 0 : this.backoff.next(),
-      retries:
-        this._options.retry.instantReconnect === true
-          ? 0
-          : this.backoff.retries,
+      backoff: isInstantReconnect ? 0 : this.backoff.next(),
+      retries,
       lastConnection: this._lastConnection,
     };
 
-    // schedule a new connection-retry if the maximum number of retries is not reached yet
-    if (
-      this._options.retry.maxRetries === undefined ||
-      retryEventDetail.retries <= this._options.retry.maxRetries
-    ) {
-      this.retryTimeout = globalThis.setTimeout(
-        () => handleRetryEvent(retryEventDetail),
-        retryEventDetail.backoff,
-      );
-    }
+    // handler dispatches the retry event to all listeners of the retry event-type
+    const handleRetryEvent = (detail: RetryEventDetail) => {
+      this.retryTimeout = undefined;
+      this.handleEvent(WebsocketEvent.retry, detail);
+    };
+
+    this.retryTimeout = globalThis.setTimeout(
+      () => handleRetryEvent(retryEventDetail),
+      retryEventDetail.backoff,
+    );
   }
 
   /**
    * Cancels the scheduled connection-retry, if there is one.
    */
   private cancelScheduledConnectionRetry() {
-    globalThis.clearTimeout(this.retryTimeout);
+    if (this.retryTimeout !== undefined) {
+      globalThis.clearTimeout(this.retryTimeout);
+      this.retryTimeout = undefined;
+    }
+  }
+
+  /**
+   * Starts the heartbeat loop, if heartbeat settings are provided.
+   */
+  private startHeartbeat() {
+    this.stopHeartbeat();
+
+    const heartbeat = this._options.heartbeat;
+    if (heartbeat === undefined) {
+      return;
+    }
+
+    this.heartbeatInterval = globalThis.setInterval(
+      () => this.sendHeartbeat(),
+      heartbeat.intervalMs,
+    );
+  }
+
+  /**
+   * Sends a ping and starts a timeout waiting for the next pong.
+   */
+  private sendHeartbeat() {
+    const heartbeat = this._options.heartbeat;
+    if (
+      heartbeat === undefined ||
+      this._underlyingWebsocket.readyState !== WebSocket.OPEN
+    ) {
+      return;
+    }
+
+    try {
+      this._underlyingWebsocket.ping();
+    } catch {
+      this.stopHeartbeat();
+      this._underlyingWebsocket.terminate();
+      return;
+    }
+
+    // Only start a new timeout if no pong is currently pending. Sending
+    // additional pings must not postpone the deadline indefinitely.
+    if (this.heartbeatTimeout !== undefined) {
+      return;
+    }
+
+    this.heartbeatTimeout = globalThis.setTimeout(() => {
+      this.heartbeatTimeout = undefined;
+      this.stopHeartbeat();
+      this._underlyingWebsocket.terminate();
+    }, heartbeat.timeoutMs ?? heartbeat.intervalMs);
+  }
+
+  /**
+   * Stops the heartbeat loop and clears the pending pong timeout.
+   */
+  private stopHeartbeat() {
+    if (this.heartbeatInterval !== undefined) {
+      globalThis.clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = undefined;
+    }
+    this.clearHeartbeatTimeout();
+  }
+
+  /**
+   * Clears the pending pong timeout.
+   */
+  private clearHeartbeatTimeout() {
+    if (this.heartbeatTimeout !== undefined) {
+      globalThis.clearTimeout(this.heartbeatTimeout);
+      this.heartbeatTimeout = undefined;
+    }
   }
 }

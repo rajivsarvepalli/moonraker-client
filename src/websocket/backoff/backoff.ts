@@ -9,13 +9,14 @@ export interface Backoff {
     readonly retries: number;
 
     /**
-     * Current number in the series.
+     * The delay that will be returned by the next call to next().
      */
     readonly current: number;
 
     /**
-     * Advances the series to the next number and returns it.
-     * @return the next number in the series
+     * Returns the current number in the series, then advances to the next
+     * number.
+     * @return the current number in the series
      */
     next(): number;
 
