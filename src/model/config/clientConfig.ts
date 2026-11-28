@@ -51,8 +51,14 @@ export interface MoonrakerClientConfig {
     headers?: Record<string, string>;
 
     /**
+     * Throw MoonrakerError instances instead of swallowing request failures
+     * and returning false/undefined from convenience methods. Defaults to false.
+     */
+    throwOnError?: boolean;
+
+    /**
      * The maximum queue size of the websocket message queue.
-     * Defaults to 10,000.
+     * Defaults to 10_000.
      */
     websocketMessageQueueSize?: number;
 }

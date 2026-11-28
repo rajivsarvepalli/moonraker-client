@@ -2,6 +2,7 @@ export { MoonrakerClient } from './clients/moonrakerClient';
 export { MoonrakerHttpClient } from './clients/httpClient';
 
 export * from './model';
+export * from './errors';
 
 export { Websocket } from './websocket/websocketClient';
 export { WebsocketBuilder } from './websocket/websocketClientBuilder';
