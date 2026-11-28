@@ -17,7 +17,10 @@ export type {
   ReconnectEventDetail,
 } from './websocket/websocketEvent';
 export type { WebsocketBuffer } from './websocket/websocketBuffer';
-export type { WebsocketOptions } from './websocket/websocketOptions';
+export type {
+  WebsocketHeartbeatOptions,
+  WebsocketOptions,
+} from './websocket/websocketOptions';
 export type { WebsocketConnectionRetryOptions } from './websocket/websocketRetryOptions';
 export type { Backoff } from './websocket/backoff/backoff';
 export { ExponentialBackoff } from './websocket/backoff/exponentialBackoff';

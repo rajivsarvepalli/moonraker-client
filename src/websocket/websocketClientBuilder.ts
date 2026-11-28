@@ -1,3 +1,4 @@
+import type { ClientOptions } from 'ws';
 import { Backoff } from './backoff/backoff';
 import {
   WebsocketEvent,
@@ -6,7 +7,7 @@ import {
 } from './websocketEvent';
 import { Websocket } from './websocketClient';
 import { WebsocketBuffer } from './websocketBuffer';
-import { WebsocketOptions } from './websocketOptions';
+import { WebsocketHeartbeatOptions, WebsocketOptions } from './websocketOptions';
 
 /**
  * Builder for websockets.
@@ -141,6 +142,50 @@ export class WebsocketBuilder {
    */
   get buffer(): WebsocketBuffer | undefined {
     return this._options?.buffer;
+  }
+
+  /**
+   * Adds options for the underlying `ws` WebSocket constructor. Subsequent calls
+   * to this method will override the previously set options.
+   *
+   * @param connectionOptions options such as headers, TLS settings, or handshakeTimeout
+   */
+  public withConnectionOptions(
+    connectionOptions: ClientOptions | undefined,
+  ): WebsocketBuilder {
+    this._options = { ...this._options, connectionOptions };
+    return this;
+  }
+
+  /**
+   * Getter for the underlying WebSocket connection options.
+   *
+   * @returns the connection options, undefined if none have been set
+   */
+  get connectionOptions(): ClientOptions | undefined {
+    return this._options?.connectionOptions;
+  }
+
+  /**
+   * Adds websocket heartbeat settings. Subsequent calls to this method will
+   * override the previously set heartbeat.
+   *
+   * @param heartbeat the heartbeat settings
+   */
+  public withHeartbeat(
+    heartbeat: WebsocketHeartbeatOptions | undefined,
+  ): WebsocketBuilder {
+    this._options = { ...this._options, heartbeat };
+    return this;
+  }
+
+  /**
+   * Getter for the websocket heartbeat settings.
+   *
+   * @returns the heartbeat settings, undefined if none have been set
+   */
+  get heartbeat(): WebsocketHeartbeatOptions | undefined {
+    return this._options?.heartbeat;
   }
 
   /**

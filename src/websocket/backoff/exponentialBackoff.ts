@@ -9,6 +9,9 @@ import { Backoff } from './backoff';
  *    backoff = base * 2^i                | without bound
  *    backoff = base * 2^min(i, expMax)   | with bound
  *
+ * `maxDelayMs` can be used to cap the delay even when no exponent bound
+ * is provided.
+ *
  * Example:
  *
  * 1) Without bound:
@@ -33,25 +36,36 @@ import { Backoff } from './backoff';
 export class ExponentialBackoff implements Backoff {
   private readonly base: number;
   private readonly expMax?: number;
+  private readonly maxDelayMs?: number;
   private i: number;
   private _retries = 0;
+  private nextDelay: number;
 
   /**
    * Creates a new ExponentialBackoff.
    * @param base the base of the exponentiation
    * @param expMax the maximum exponent, no bound if undefined
+   * @param maxDelayMs optional maximum delay in milliseconds
    */
-  constructor(base: number, expMax?: number) {
+  constructor(base: number, expMax?: number, maxDelayMs?: number) {
     if (!Number.isInteger(base) || base < 0) {
       throw new Error('Base must be a positive integer or zero');
     }
     if (expMax !== undefined && (!Number.isInteger(expMax) || expMax < 0)) {
       throw new Error('ExpMax must be a undefined, a positive integer or zero');
     }
+    if (
+      maxDelayMs !== undefined &&
+      (!Number.isInteger(maxDelayMs) || maxDelayMs <= 0)
+    ) {
+      throw new Error('MaxDelayMs must be undefined or a positive integer');
+    }
 
     this.base = base;
     this.expMax = expMax;
+    this.maxDelayMs = maxDelayMs;
     this.i = 0;
+    this.nextDelay = this.calculateDelay();
   }
 
   get retries() {
@@ -59,20 +73,32 @@ export class ExponentialBackoff implements Backoff {
   }
 
   get current(): number {
-    return this.base * Math.pow(2, this.i);
+    return this.nextDelay;
   }
 
   next(): number {
+    const delay = this.nextDelay;
+
     this._retries++;
     this.i =
       this.expMax === undefined
         ? this.i + 1
         : Math.min(this.i + 1, this.expMax);
-    return this.current;
+    this.nextDelay = this.calculateDelay();
+
+    return delay;
   }
 
   reset(): void {
     this._retries = 0;
     this.i = 0;
+    this.nextDelay = this.calculateDelay();
+  }
+
+  private calculateDelay(): number {
+    const delay = this.base * Math.pow(2, this.i);
+    return this.maxDelayMs === undefined
+      ? delay
+      : Math.min(delay, this.maxDelayMs);
   }
 }
