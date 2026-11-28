@@ -18,8 +18,8 @@ export class MoonrakerClient {
   websocketClient: Websocket;
 
   constructor(configValue: MoonrakerClientConfig, httpClientConfig?: CreateAxiosDefaults) {
-    this.config = configValue;
-    this.config.moonrakerUrl = configValue.moonrakerUrl.endsWith('/') ? configValue.moonrakerUrl.slice(0, -1) : configValue.moonrakerUrl;
+    this.config = { ...configValue };
+    this.config.moonrakerUrl = this.config.moonrakerUrl.replace(/\/+$/, '');
     this.httpClient = new MoonrakerHttpClient(this.config, httpClientConfig);
     this.websocketClient = new WebsocketBuilder(this.config.moonrakerUrl + '/websocket')
       .withBuffer(new RingQueue(this.config.websocketMessageQueueSize ?? 10000))
