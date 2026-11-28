@@ -46,7 +46,6 @@ import {
   WebsocketEventListener,
   WebsocketEvent,
   WebsocketEventListenerOptions,
-  WebsocketEventMap,
 } from '../websocket/websocketEvent';
 import { WebsocketBuilder } from '../websocket/websocketClientBuilder';
 import { Websocket } from '../websocket/websocketClient';
@@ -672,6 +671,7 @@ export class MoonrakerClient {
     });
   }
 
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   async getOctoprintPrinterData(headers?: any): Promise<PrinterData | undefined> {
     return this.httpRequest({
       method: 'get',
